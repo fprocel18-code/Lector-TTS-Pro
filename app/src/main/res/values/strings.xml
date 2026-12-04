@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">Lector TTS de Voces</string>
+    <string name="app_subtitle">Motor Neuronal Edge TTS</string>
+    <string name="tab_editor">Editor</string>
+    <string name="tab_reader">Lector</string>
+    <string name="tab_batch">Lotes</string>
+    <string name="tab_voices">Voces</string>
+    <string name="action_listen_realtime">Escuchar en Tiempo Real</string>
+    <string name="action_pause">Pausar</string>
+    <string name="action_stop">Detener</string>
+    <string name="action_dialogue_voices">Voces de Diálogo</string>
+    <string name="action_upload_doc">Subir EPUB o PDF</string>
+    <string name="action_change_doc">Cambiar</string>
+    <string name="action_generate_ai_title">Generar Título con IA</string>
+    <string name="action_export_mp3">Guardar MP3</string>
+    <string name="firebase_ai_placeholder_notice">Los títulos automáticos usan extracción local heurística porque la integración de Gemini con Firebase no está habilitada.</string>
+</resources>
