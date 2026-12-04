@@ -13,6 +13,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -20,10 +22,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Coordinates background staggered synthesis, chunk caching, and gapless playback
- * for the Real-Time Teleprompter Reader.
+ * Coordinates parallel background synthesis (3 concurrent background workers + 4x parallel MP3 export),
+ * chunk caching, and gapless playback for the Real-Time Teleprompter Reader while respecting
+ * Microsoft Edge TTS concurrency limits (max 4 simultaneous WebSockets in EdgeTtsClient).
  */
 class ReaderEngine(
     private val scope: CoroutineScope,
@@ -34,7 +38,7 @@ class ReaderEngine(
     private val updateState: ((MultiTtsUiState) -> MultiTtsUiState) -> Unit
 ) {
     private val inFlight = ConcurrentHashMap<Int, Deferred<ChunkAudioState>>()
-    private val workerMutex = Mutex()
+    private val claimMutex = Mutex()
     private var backgroundWorkerJob: Job? = null
     private var pauseTimerJob: Job? = null
     private var epoch = 0L
@@ -79,30 +83,56 @@ class ReaderEngine(
     private fun startBackgroundSynthesisWorker() {
         backgroundWorkerJob?.cancel()
         val capturedEpoch = epoch
+        val totalChunks = readState().readerChunks.size
+        if (totalChunks == 0) return
+
+        val workerCount = minOf(BACKGROUND_WORKER_COUNT, totalChunks)
         backgroundWorkerJob = scope.launch {
-            while (isActive && capturedEpoch == epoch) {
-                val state = readState()
-                val chunks = state.readerChunks
-                if (chunks.isEmpty()) break
+            coroutineScope {
+                repeat(workerCount) { workerIdx ->
+                    launch {
+                        // Small stagger avoids opening all TLS/WebSocket handshakes on the exact same ms
+                        if (workerIdx > 0) delay(workerIdx * 80L)
 
-                val nextIdx = pickNextPriorityIndex(chunks, state.currentChunkIndex, state.chunkAudios)
-                if (nextIdx == null) {
-                    val allDone = chunks.indices.all { i ->
-                        state.chunkAudios[i]?.status == ChunkLoadStatus.READY
+                        while (isActive && capturedEpoch == epoch) {
+                            val claimed = claimNextPriorityJob(capturedEpoch)
+                            if (claimed == null) {
+                                val s = readState()
+                                val allDone = s.readerChunks.isNotEmpty() && s.readerChunks.indices.all { i ->
+                                    s.chunkAudios[i]?.status == ChunkLoadStatus.READY
+                                }
+                                if (allDone && !s.allReadyBanner && capturedEpoch == epoch) {
+                                    updateState { it.copy(allReadyBanner = true) }
+                                }
+                                break
+                            }
+
+                            val (idx, deferred) = claimed
+                            deferred.await()
+
+                            val curIdx = readState().currentChunkIndex
+                            val isUrgent = idx <= curIdx + 2
+                            delay(if (isUrgent) 20L else 45L)
+                        }
                     }
-                    if (allDone && !state.allReadyBanner) {
-                        updateState { it.copy(allReadyBanner = true) }
-                    }
-                    break
                 }
-
-                workerMutex.withLock {
-                    fetchChunk(nextIdx, capturedEpoch, forceRetry = false)
-                }
-
-                val isUrgent = nextIdx <= state.currentChunkIndex + 1
-                delay(if (isUrgent) 30L else 60L)
             }
+        }
+    }
+
+    private suspend fun claimNextPriorityJob(capturedEpoch: Long): Pair<Int, Deferred<ChunkAudioState>>? {
+        return claimMutex.withLock {
+            if (capturedEpoch != epoch) return@withLock null
+            val state = readState()
+            val chunks = state.readerChunks
+            if (chunks.isEmpty()) return@withLock null
+
+            val nextIdx = pickNextPriorityIndex(chunks, state.currentChunkIndex, state.chunkAudios)
+                ?: return@withLock null
+
+            val deferred = createOrReuseDeferredLocked(nextIdx, capturedEpoch, forceRetry = false)
+                ?: return@withLock null
+            nextIdx to deferred
         }
     }
 
@@ -121,20 +151,48 @@ class ReaderEngine(
 
         return candidates.firstOrNull { idx ->
             val st = chunkAudios[idx]?.status
-            st == null || st == ChunkLoadStatus.IDLE
+            !inFlight.containsKey(idx) && (st == null || st == ChunkLoadStatus.IDLE)
         }
     }
 
     private suspend fun fetchChunk(index: Int, capturedEpoch: Long, forceRetry: Boolean): ChunkAudioState? {
-        val state = readState()
-        val chunk = state.readerChunks.getOrNull(index) ?: return null
+        val quickState = readState()
+        if (index !in quickState.readerChunks.indices) return null
 
         if (!forceRetry) {
-            val existing = state.chunkAudios[index]
-            if (existing != null && (existing.status == ChunkLoadStatus.READY || existing.status == ChunkLoadStatus.LOADING)) {
+            val existing = quickState.chunkAudios[index]
+            if (existing?.status == ChunkLoadStatus.READY && existing.filePath != null && File(existing.filePath).exists()) {
                 return existing
             }
             inFlight[index]?.let { return it.await() }
+        }
+
+        val deferred = claimMutex.withLock {
+            createOrReuseDeferredLocked(index, capturedEpoch, forceRetry)
+        } ?: return null
+
+        return deferred.await()
+    }
+
+    private fun createOrReuseDeferredLocked(
+        index: Int,
+        capturedEpoch: Long,
+        forceRetry: Boolean
+    ): Deferred<ChunkAudioState>? {
+        val state = readState()
+        val chunk = state.readerChunks.getOrNull(index) ?: return null
+
+        val existing = state.chunkAudios[index]
+        // Reuse already ready chunk unless explicitly retrying a missing/errored file
+        if (existing?.status == ChunkLoadStatus.READY && existing.filePath != null && File(existing.filePath).exists()) {
+            return kotlinx.coroutines.CompletableDeferred(existing)
+        }
+
+        // If already in-flight right now, always await it instead of issuing a duplicate request to Microsoft
+        inFlight[index]?.let { active ->
+            if (!forceRetry || existing?.status == ChunkLoadStatus.LOADING) {
+                return active
+            }
         }
 
         val loading = ChunkAudioState(status = ChunkLoadStatus.LOADING)
@@ -175,7 +233,7 @@ class ReaderEngine(
         }
 
         inFlight[index] = deferred
-        return deferred.await()
+        return deferred
     }
 
     fun playChunk(index: Int) {
@@ -195,9 +253,11 @@ class ReaderEngine(
             )
         }
 
-        // Prefetch immediate next chunk concurrently
-        if (index + 1 in state.readerChunks.indices) {
-            scope.launch { fetchChunk(index + 1, capturedEpoch, forceRetry = false) }
+        // Prefetch immediate next 2 chunks concurrently if not ready yet
+        for (offset in 1..2) {
+            if (index + offset in state.readerChunks.indices) {
+                scope.launch { fetchChunk(index + offset, capturedEpoch, forceRetry = false) }
+            }
         }
 
         val existing = state.chunkAudios[index]
@@ -308,26 +368,94 @@ class ReaderEngine(
         if (chunks.isEmpty()) return null
         val capturedEpoch = epoch
 
-        val paths = mutableListOf<String>()
+        val orderedPaths = arrayOfNulls<String>(chunks.size)
+        val pendingIndices = mutableListOf<Int>()
+
         for (i in chunks.indices) {
-            updateState {
-                it.copy(downloadProgress = DownloadProgress(i + 1, chunks.size, "Sintetizando fragmentos"))
-            }
-            var chunkState = readState().chunkAudios[i]
-            if (chunkState?.status != ChunkLoadStatus.READY || chunkState.filePath == null) {
-                chunkState = fetchChunk(i, capturedEpoch, forceRetry = true)
-            }
+            val chunkState = readState().chunkAudios[i]
             val path = chunkState?.filePath
-            if (path == null || !File(path).exists()) {
+            if (chunkState?.status == ChunkLoadStatus.READY && path != null && File(path).exists()) {
+                orderedPaths[i] = path
+            } else {
+                pendingIndices.add(i)
+            }
+        }
+
+        val initialDone = chunks.size - pendingIndices.size
+        val completedCount = AtomicInteger(initialDone)
+        updateState {
+            it.copy(
+                downloadProgress = DownloadProgress(
+                    current = initialDone,
+                    total = chunks.size,
+                    phase = "Sintetizando fragmentos en paralelo"
+                )
+            )
+        }
+
+        if (pendingIndices.isNotEmpty()) {
+            val nextPendingPos = AtomicInteger(0)
+            val progressMutex = Mutex()
+            val workerCount = minOf(EXPORT_WORKER_COUNT, pendingIndices.size)
+            var failureIndex: Int? = null
+
+            coroutineScope {
+                val jobs = (0 until workerCount).map { workerIdx ->
+                    async {
+                        if (workerIdx > 0) delay(workerIdx * 60L)
+                        while (isActive && capturedEpoch == epoch && failureIndex == null) {
+                            val pos = nextPendingPos.getAndIncrement()
+                            if (pos >= pendingIndices.size) break
+                            val chunkIdx = pendingIndices[pos]
+
+                            val currentChunkState = readState().chunkAudios[chunkIdx]
+                            val shouldForceRetry = currentChunkState?.status == ChunkLoadStatus.ERROR
+                            val result = fetchChunk(chunkIdx, capturedEpoch, forceRetry = shouldForceRetry)
+                            val filePath = result?.filePath
+                            if (result?.status == ChunkLoadStatus.READY && filePath != null && File(filePath).exists()) {
+                                orderedPaths[chunkIdx] = filePath
+                                val done = completedCount.incrementAndGet()
+                                progressMutex.withLock {
+                                    updateState {
+                                        it.copy(
+                                            downloadProgress = DownloadProgress(
+                                                current = done,
+                                                total = chunks.size,
+                                                phase = "Sintetizando en paralelo ($EXPORT_WORKER_COUNT hilos)"
+                                            )
+                                        )
+                                    }
+                                }
+                            } else {
+                                failureIndex = chunkIdx
+                                break
+                            }
+                        }
+                    }
+                }
+                jobs.awaitAll()
+            }
+
+            failureIndex?.let { failed ->
                 updateState {
                     it.copy(
                         downloadProgress = null,
-                        apiError = "No se pudo obtener el audio del fragmento ${i + 1}"
+                        apiError = "No se pudo obtener el audio del fragmento ${failed + 1}"
                     )
                 }
                 return null
             }
-            paths.add(path)
+        }
+
+        val finalPaths = orderedPaths.filterNotNull()
+        if (finalPaths.size != chunks.size) {
+            updateState {
+                it.copy(
+                    downloadProgress = null,
+                    apiError = "Faltan fragmentos por sintetizar para generar el MP3 completo."
+                )
+            }
+            return null
         }
 
         updateState { it.copy(downloadProgress = DownloadProgress(chunks.size, chunks.size, "Uniendo audio MP3")) }
@@ -345,8 +473,13 @@ class ReaderEngine(
                 }
             }
         val safeName = TitleUtils.sanitizeFileName(resolvedTitle, "Audio_Completo")
-        val mergedPath = repo.mergeAudioFiles(paths, "${safeName}_${System.currentTimeMillis()}.mp3")
+        val mergedPath = repo.mergeAudioFiles(finalPaths, "${safeName}_${System.currentTimeMillis()}.mp3")
         updateState { it.copy(downloadProgress = null) }
         return mergedPath to "$safeName.mp3"
+    }
+
+    private companion object {
+        const val BACKGROUND_WORKER_COUNT = 3
+        const val EXPORT_WORKER_COUNT = 4
     }
 }

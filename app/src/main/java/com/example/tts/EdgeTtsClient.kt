@@ -109,7 +109,7 @@ class EdgeTtsClient {
             } catch (t: Throwable) {
                 lastError = t
                 if (attempt < retries) {
-                    val backoffMs = attempt * 650L + (50L..250L).random()
+                    val backoffMs = attempt * 750L + (120L..450L).random()
                     delay(backoffMs)
                 }
             }
