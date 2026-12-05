@@ -58,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.model.BatchFragment
 import com.example.model.BatchFragmentStatus
+import com.example.ui.components.BatchOutputFolderCard
 import com.example.ui.theme.LocalStudioColors
 import com.example.viewmodel.MultiTtsUiState
 
@@ -87,6 +88,10 @@ fun BatchSynthesizerTab(
     onUndoClearAll: () -> Unit,
     onStartFullBatch: () -> Unit,
     onCancelBatch: () -> Unit,
+    onPickOutputFolder: () -> Unit,
+    onClearOutputFolder: () -> Unit,
+    onToggleAutoDownload: (Boolean) -> Unit,
+    onSaveCompletedToFolder: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val studio = LocalStudioColors.current
@@ -96,6 +101,9 @@ fun BatchSynthesizerTab(
     val filledCount = remember(state.batchFragments) {
         state.batchFragments.count { it.text.isNotBlank() }
     }
+    val completedCount = remember(state.batchFragments) {
+        state.batchFragments.count { it.status == BatchFragmentStatus.COMPLETED && it.audioFilePath != null }
+    }
 
     Column(
         modifier = modifier
@@ -104,6 +112,19 @@ fun BatchSynthesizerTab(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        BatchOutputFolderCard(
+            folderUri = state.batchOutputFolderUri,
+            folderName = state.batchOutputFolderName,
+            autoDownloadEnabled = state.batchAutoDownloadEnabled,
+            autoSaveNotice = state.batchAutoSaveNotice,
+            completedCount = completedCount,
+            isBusy = state.isBatchRunning || state.isCopyingStaggered,
+            onPickFolder = onPickOutputFolder,
+            onClearFolder = onClearOutputFolder,
+            onToggleAutoDownload = onToggleAutoDownload,
+            onSaveCompletedNow = onSaveCompletedToFolder
+        )
+
         // 1. Master Paste & Split Card
         Surface(
             shape = RoundedCornerShape(18.dp),

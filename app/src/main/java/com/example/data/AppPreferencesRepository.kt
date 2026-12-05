@@ -2,6 +2,7 @@ package com.example.data
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -40,6 +41,9 @@ class AppPreferencesRepository(private val context: Context) {
         val BATCH_FRAGMENTS = stringPreferencesKey("batch_fragments")
         val MASTER_TEXT = stringPreferencesKey("batch_master_text")
         val REPLACE_WITH_SPEAKER = booleanPreferencesKey("batch_replace_speaker")
+        val BATCH_OUTPUT_TREE_URI = stringPreferencesKey("batch_output_tree_uri")
+        val BATCH_OUTPUT_FOLDER_NAME = stringPreferencesKey("batch_output_folder_name")
+        val BATCH_AUTO_DOWNLOAD = booleanPreferencesKey("batch_auto_download")
         val HISTORY_ITEMS = stringPreferencesKey("tts_history_items")
     }
 
@@ -52,6 +56,9 @@ class AppPreferencesRepository(private val context: Context) {
         val batchFragments: List<BatchFragment>,
         val masterText: String,
         val replaceWithSpeaker: Boolean,
+        val batchOutputFolderUri: String?,
+        val batchOutputFolderName: String?,
+        val batchAutoDownloadEnabled: Boolean,
         val history: List<HistoryItem>
     )
 
@@ -90,6 +97,13 @@ class AppPreferencesRepository(private val context: Context) {
 
         val masterText = prefs[Keys.MASTER_TEXT] ?: ""
         val replaceWithSpeaker = prefs[Keys.REPLACE_WITH_SPEAKER] ?: false
+        val savedFolderUri = prefs[Keys.BATCH_OUTPUT_TREE_URI]
+        val hasPersistedGrant = savedFolderUri != null && context.contentResolver.persistedUriPermissions.any {
+            it.uri.toString() == savedFolderUri && it.isWritePermission
+        }
+        val batchOutputFolderUri = if (hasPersistedGrant) savedFolderUri else null
+        val batchOutputFolderName = if (hasPersistedGrant) prefs[Keys.BATCH_OUTPUT_FOLDER_NAME] else null
+        val batchAutoDownloadEnabled = prefs[Keys.BATCH_AUTO_DOWNLOAD] ?: true
 
         val history: List<HistoryItem> = prefs[Keys.HISTORY_ITEMS]?.let { raw ->
             runCatching { json.decodeFromString<List<HistoryItem>>(raw) }.getOrNull()
@@ -104,6 +118,9 @@ class AppPreferencesRepository(private val context: Context) {
             batchFragments = batchFragments,
             masterText = masterText,
             replaceWithSpeaker = replaceWithSpeaker,
+            batchOutputFolderUri = batchOutputFolderUri,
+            batchOutputFolderName = batchOutputFolderName,
+            batchAutoDownloadEnabled = batchAutoDownloadEnabled,
             history = history
         )
     }
@@ -152,6 +169,22 @@ class AppPreferencesRepository(private val context: Context) {
         context.multiTtsDataStore.edit { it[Keys.REPLACE_WITH_SPEAKER] = enabled }
     }
 
+    suspend fun saveBatchOutputFolder(uriString: String?, folderName: String?) {
+        context.multiTtsDataStore.edit { prefs ->
+            if (uriString.isNullOrBlank()) {
+                prefs.remove(Keys.BATCH_OUTPUT_TREE_URI)
+                prefs.remove(Keys.BATCH_OUTPUT_FOLDER_NAME)
+            } else {
+                prefs[Keys.BATCH_OUTPUT_TREE_URI] = uriString
+                prefs[Keys.BATCH_OUTPUT_FOLDER_NAME] = folderName ?: "Carpeta seleccionada"
+            }
+        }
+    }
+
+    suspend fun saveBatchAutoDownload(enabled: Boolean) {
+        context.multiTtsDataStore.edit { it[Keys.BATCH_AUTO_DOWNLOAD] = enabled }
+    }
+
     suspend fun saveHistory(history: List<HistoryItem>) {
         context.multiTtsDataStore.edit { it[Keys.HISTORY_ITEMS] = json.encodeToString(history.take(50)) }
     }
@@ -190,6 +223,89 @@ class AppPreferencesRepository(private val context: Context) {
             }
             true
         } ?: false
+    }
+
+    suspend fun resolveTreeFolderDisplayName(treeUri: Uri): String = withContext(Dispatchers.IO) {
+        runCatching {
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+            context.contentResolver.query(
+                docUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx)?.takeIf { it.isNotBlank() } else null
+                } else null
+            }
+        }.getOrNull()
+            ?: treeUri.lastPathSegment?.substringAfterLast(':')?.ifBlank { null }
+            ?: "Carpeta seleccionada"
+    }
+
+    suspend fun saveFileToTreeFolder(
+        treeUriString: String,
+        sourceFilePath: String,
+        targetDisplayName: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val src = File(sourceFilePath)
+            require(src.exists()) { "El archivo de audio temporal no existe." }
+
+            val treeUri = Uri.parse(treeUriString)
+            val resolver = context.contentResolver
+            val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId)
+
+            var existingDocUri: Uri? = null
+            runCatching {
+                resolver.query(
+                    childrenUri,
+                    arrayOf(
+                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                    ),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    while (cursor.moveToNext()) {
+                        val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                        if (name == targetDisplayName && idIdx >= 0) {
+                            val docId = cursor.getString(idIdx)
+                            existingDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                            break
+                        }
+                    }
+                }
+            }
+
+            // Delete existing file with same name if present so SAF won't append " (1)"
+            existingDocUri?.let { oldUri ->
+                runCatching { DocumentsContract.deleteDocument(resolver, oldUri) }
+            }
+
+            val destUri = DocumentsContract.createDocument(
+                resolver,
+                parentDocUri,
+                "audio/mpeg",
+                targetDisplayName
+            ) ?: error("No se pudo crear $targetDisplayName en la carpeta seleccionada.")
+
+            resolver.openOutputStream(destUri)?.use { out ->
+                src.inputStream().use { input ->
+                    input.copyTo(out)
+                }
+            } ?: error("No se pudo escribir en $targetDisplayName.")
+
+            targetDisplayName
+        }
     }
 
     fun clearCachedAudioFiles() {

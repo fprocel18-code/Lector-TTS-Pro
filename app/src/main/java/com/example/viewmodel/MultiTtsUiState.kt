@@ -97,6 +97,10 @@ data class MultiTtsUiState(
     val isKeyStepMode: Boolean = false,
     val keyStepQueueIds: List<String> = emptyList(),
     val keyStepIndex: Int = 0,
+    val batchOutputFolderUri: String? = null,
+    val batchOutputFolderName: String? = null,
+    val batchAutoDownloadEnabled: Boolean = true,
+    val batchAutoSaveNotice: String? = null,
 
     // History
     val history: List<HistoryItem> = emptyList(),

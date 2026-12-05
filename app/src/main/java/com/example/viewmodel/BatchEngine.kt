@@ -154,7 +154,8 @@ class BatchEngine(
                 keyStepQueueIds = emptyList(),
                 keyStepIndex = 0,
                 copiedFragmentIds = emptySet(),
-                activeBatchPlayingId = null
+                activeBatchPlayingId = null,
+                batchAutoSaveNotice = null
             )
         }
         scope.launch {
@@ -221,7 +222,8 @@ class BatchEngine(
                 copyNotice = null,
                 copiedFragmentIds = emptySet(),
                 isKeyStepMode = false,
-                keyStepQueueIds = emptyList()
+                keyStepQueueIds = emptyList(),
+                batchAutoSaveNotice = null
             )
         }
         scope.launch { repo.saveBatchFragments(next) }
@@ -546,13 +548,38 @@ class BatchEngine(
 
             val validPaths = partPaths.filterNotNull()
             val mergedPath = repo.mergeAudioFiles(validPaths, "Fragmento_${frag.label}_${System.currentTimeMillis()}.mp3")
+            val latestState = readState()
+            var progressLabel = "Listo (${frag.label}.mp3)"
+            var autoSaveNoticeUpdate: String? = null
+            var autoSaveErrorUpdate: String? = null
+
+            val folderUri = latestState.batchOutputFolderUri
+            if (latestState.batchAutoDownloadEnabled && !folderUri.isNullOrBlank()) {
+                val targetName = "Fragmento_${frag.label}.mp3"
+                val saveRes = repo.saveFileToTreeFolder(folderUri, mergedPath, targetName)
+                if (saveRes.isSuccess) {
+                    progressLabel = "Guardado en carpeta ($targetName)"
+                    autoSaveNoticeUpdate = "Descargado en ${latestState.batchOutputFolderName ?: "carpeta"}: $targetName"
+                } else {
+                    autoSaveErrorUpdate = "Fragmento ${frag.label} listo, pero no se pudo guardar en carpeta: ${saveRes.exceptionOrNull()?.message}"
+                }
+            }
+
             updateFragmentAt(index) {
                 it.copy(
                     status = BatchFragmentStatus.COMPLETED,
-                    progressText = "Listo (${frag.label}.mp3)",
+                    progressText = progressLabel,
                     audioFilePath = mergedPath,
                     errorMessage = null
                 )
+            }
+            if (autoSaveNoticeUpdate != null || autoSaveErrorUpdate != null) {
+                updateState { s ->
+                    s.copy(
+                        batchAutoSaveNotice = autoSaveNoticeUpdate ?: s.batchAutoSaveNotice,
+                        apiError = autoSaveErrorUpdate ?: s.apiError
+                    )
+                }
             }
             repo.saveBatchFragments(readState().batchFragments)
 
@@ -620,5 +647,51 @@ class BatchEngine(
             onCompletion = { updateState { it.copy(activeBatchPlayingId = null) } },
             onError = { updateState { it.copy(activeBatchPlayingId = null) } }
         )
+    }
+
+    fun saveAllCompletedToFolder() {
+        val state = readState()
+        val folderUri = state.batchOutputFolderUri
+        if (folderUri.isNullOrBlank()) {
+            updateState { it.copy(apiError = "Primero asigna una carpeta de destino para los lotes.") }
+            return
+        }
+        val readyFragments = state.batchFragments.filter {
+            it.status == BatchFragmentStatus.COMPLETED && it.audioFilePath != null && File(it.audioFilePath).exists()
+        }
+        if (readyFragments.isEmpty()) {
+            updateState { it.copy(apiError = "No hay fragmentos ya sintetizados para guardar.") }
+            return
+        }
+
+        scope.launch {
+            var savedCount = 0
+            var lastError: String? = null
+            for (frag in readyFragments) {
+                val path = frag.audioFilePath ?: continue
+                val targetName = "Fragmento_${frag.label}.mp3"
+                val res = repo.saveFileToTreeFolder(folderUri, path, targetName)
+                if (res.isSuccess) {
+                    savedCount++
+                    val idx = readState().batchFragments.indexOfFirst { it.id == frag.id }
+                    if (idx >= 0) {
+                        updateFragmentAt(idx) { it.copy(progressText = "Guardado en carpeta ($targetName)") }
+                    }
+                } else {
+                    lastError = res.exceptionOrNull()?.message
+                }
+            }
+            repo.saveBatchFragments(readState().batchFragments)
+            updateState { s ->
+                s.copy(
+                    batchAutoSaveNotice = if (savedCount > 0) {
+                        "Se guardaron $savedCount archivo(s) MP3 en ${s.batchOutputFolderName ?: "la carpeta asignada"}."
+                    } else s.batchAutoSaveNotice,
+                    apiError = if (savedCount == 0) {
+                        lastError ?: "No se pudieron guardar los fragmentos en la carpeta seleccionada."
+                    } else s.apiError
+                )
+            }
+        }
     }
 }

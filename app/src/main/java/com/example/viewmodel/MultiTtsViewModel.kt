@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -91,6 +92,9 @@ class MultiTtsViewModel(application: Application) : AndroidViewModel(application
                     batchFragments = snap.batchFragments,
                     masterText = snap.masterText,
                     replaceTagsWithSpeaker = snap.replaceWithSpeaker,
+                    batchOutputFolderUri = snap.batchOutputFolderUri,
+                    batchOutputFolderName = snap.batchOutputFolderName,
+                    batchAutoDownloadEnabled = snap.batchAutoDownloadEnabled,
                     history = snap.history
                 )
             }
@@ -749,6 +753,53 @@ class MultiTtsViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update { it.copy(apiError = "No se pudo guardar el archivo MP3 en la ubicación seleccionada.") }
             }
         }
+    }
+
+    fun setBatchOutputFolder(treeUri: Uri?) {
+        if (treeUri == null) return
+        val resolver = getApplication<Application>().contentResolver
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        runCatching { resolver.takePersistableUriPermission(treeUri, flags) }
+
+        viewModelScope.launch {
+            val folderName = repo.resolveTreeFolderDisplayName(treeUri)
+            val uriStr = treeUri.toString()
+            repo.saveBatchOutputFolder(uriStr, folderName)
+            repo.saveBatchAutoDownload(true)
+            _uiState.update {
+                it.copy(
+                    batchOutputFolderUri = uriStr,
+                    batchOutputFolderName = folderName,
+                    batchAutoDownloadEnabled = true,
+                    batchAutoSaveNotice = "Carpeta asignada: $folderName",
+                    apiError = null
+                )
+            }
+        }
+    }
+
+    fun clearBatchOutputFolder() {
+        val prevUri = _uiState.value.batchOutputFolderUri
+        if (!prevUri.isNullOrBlank()) {
+            val resolver = getApplication<Application>().contentResolver
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            runCatching { resolver.releasePersistableUriPermission(Uri.parse(prevUri), flags) }
+        }
+        viewModelScope.launch {
+            repo.saveBatchOutputFolder(null, null)
+            _uiState.update {
+                it.copy(
+                    batchOutputFolderUri = null,
+                    batchOutputFolderName = null,
+                    batchAutoSaveNotice = null
+                )
+            }
+        }
+    }
+
+    fun setBatchAutoDownload(enabled: Boolean) {
+        _uiState.update { it.copy(batchAutoDownloadEnabled = enabled) }
+        viewModelScope.launch { repo.saveBatchAutoDownload(enabled) }
     }
 
     // --- History Actions ---

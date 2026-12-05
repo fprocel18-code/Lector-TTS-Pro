@@ -132,6 +132,14 @@ fun MultiTtsApp(
         viewModel.completePendingExport(uri)
     }
 
+    val openBatchFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.setBatchOutputFolder(uri)
+        }
+    }
+
     val navItems = listOf(
         NavDestinationItem(AppTab.EDITOR, EditorRoute, Icons.Default.EditNote, "nav_tab_editor"),
         NavDestinationItem(AppTab.READER, ReaderRoute, Icons.Default.Book, "nav_tab_reader"),
@@ -460,7 +468,11 @@ fun MultiTtsApp(
                                     onClearAll = { viewModel.batchEngine.clearAllFragments() },
                                     onUndoClearAll = { viewModel.batchEngine.undoClearAll() },
                                     onStartFullBatch = { viewModel.batchEngine.startFullBatchSynthesis() },
-                                    onCancelBatch = { viewModel.batchEngine.cancelBatchSynthesis() }
+                                    onCancelBatch = { viewModel.batchEngine.cancelBatchSynthesis() },
+                                    onPickOutputFolder = { openBatchFolderLauncher.launch(null) },
+                                    onClearOutputFolder = { viewModel.clearBatchOutputFolder() },
+                                    onToggleAutoDownload = { viewModel.setBatchAutoDownload(it) },
+                                    onSaveCompletedToFolder = { viewModel.batchEngine.saveAllCompletedToFolder() }
                                 )
                             }
 
