@@ -75,6 +75,7 @@ data class MultiTtsUiState(
     val titleBadgeMessage: String? = null,
     val showFirebaseTitleNotice: Boolean = false,
     val downloadProgress: DownloadProgress? = null,
+    val isReaderFullscreen: Boolean = false,
 
     // Batch Fragments Synthesizer
     val batchFragments: List<BatchFragment> = emptyList(),

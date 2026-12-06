@@ -11,6 +11,9 @@ import androidx.lifecycle.viewModelScope
 import com.example.ai.AiTitleRepository
 import com.example.ai.HeuristicPlaceholderAiTitleRepository
 import com.example.audio.AudioPlayerController
+import com.example.audio.MediaNotificationState
+import com.example.audio.MediaPlaybackService
+import com.example.audio.PlaybackNotificationBridge
 import com.example.data.AppPreferencesRepository
 import com.example.model.AppTab
 import com.example.model.AppThemeMode
@@ -18,6 +21,7 @@ import com.example.model.BatchFragment
 import com.example.model.ContentFormatType
 import com.example.model.HistoryItem
 import com.example.model.LoadedDocument
+import com.example.model.PlaybackState
 import com.example.model.ReaderFontSize
 import com.example.model.Voice
 import com.example.tts.EdgeTtsClient
@@ -30,6 +34,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
@@ -110,10 +116,77 @@ class MultiTtsViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update { it.copy(readerDurationMs = dur) }
             }
         }
+
+        PlaybackNotificationBridge.registerCallbacks(
+            onPlayPause = { readerEngine.togglePlayPause() },
+            onPrevious = {
+                val cur = _uiState.value.currentChunkIndex
+                if (cur > 0) readerEngine.playChunk(cur - 1)
+            },
+            onNext = {
+                val s = _uiState.value
+                if (s.currentChunkIndex < s.readerChunks.lastIndex) {
+                    readerEngine.playChunk(s.currentChunkIndex + 1)
+                }
+            },
+            onStop = { readerEngine.stopPlayback() }
+        )
+
+        var wasForegroundActive = false
+        viewModelScope.launch {
+            _uiState
+                .map { s ->
+                    val active = s.playbackState != PlaybackState.IDLE && s.readerChunks.isNotEmpty()
+                    val curChunk = s.readerChunks.getOrNull(s.currentChunkIndex)
+                    val title = s.readerTitleInput.ifBlank { s.customFileName }.ifBlank { "Lector TTS de Voces" }
+                    val speakerName = curChunk?.voice?.name ?: s.selectedVoice.name
+                    val tagSuffix = curChunk?.tag?.let { " ($it)" } ?: ""
+                    val subtitle = if (s.readerChunks.isNotEmpty()) {
+                        "Párrafo ${s.currentChunkIndex + 1}/${s.readerChunks.size} • $speakerName$tagSuffix"
+                    } else {
+                        speakerName
+                    }
+                    MediaNotificationState(
+                        isActive = active,
+                        isPlaying = s.playbackState == PlaybackState.PLAYING,
+                        title = title,
+                        subtitle = subtitle,
+                        chunkIndex = s.currentChunkIndex,
+                        totalChunks = s.readerChunks.size,
+                        positionMs = s.readerPositionMs.toLong(),
+                        durationMs = s.readerDurationMs.toLong(),
+                        playbackSpeed = s.playbackRate
+                    )
+                }
+                .distinctUntilChanged()
+                .collect { notifState ->
+                    PlaybackNotificationBridge.updateState(notifState)
+                    if (notifState.isActive && !wasForegroundActive) {
+                        wasForegroundActive = true
+                        MediaPlaybackService.startOrUpdate(getApplication())
+                    } else if (!notifState.isActive && wasForegroundActive) {
+                        wasForegroundActive = false
+                        MediaPlaybackService.stop(getApplication())
+                    }
+                }
+        }
     }
 
     fun selectTab(tab: AppTab) {
-        _uiState.update { it.copy(activeTab = tab) }
+        _uiState.update {
+            it.copy(
+                activeTab = tab,
+                isReaderFullscreen = if (tab == AppTab.READER) it.isReaderFullscreen else false
+            )
+        }
+    }
+
+    fun setReaderFullscreen(enabled: Boolean) {
+        _uiState.update { it.copy(isReaderFullscreen = enabled) }
+    }
+
+    fun toggleReaderFullscreen() {
+        _uiState.update { it.copy(isReaderFullscreen = !it.isReaderFullscreen) }
     }
 
     fun toggleTheme() {
@@ -890,6 +963,9 @@ class MultiTtsViewModel(application: Application) : AndroidViewModel(application
 
     override fun onCleared() {
         super.onCleared()
+        PlaybackNotificationBridge.clearCallbacks()
+        PlaybackNotificationBridge.updateState(MediaNotificationState(isActive = false))
+        MediaPlaybackService.stop(getApplication())
         player.release()
     }
 }

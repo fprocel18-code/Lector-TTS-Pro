@@ -1,11 +1,15 @@
 package com.example
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -51,9 +55,13 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -140,6 +148,27 @@ fun MultiTtsApp(
         }
     }
 
+    val context = LocalContext.current
+    var askedNotifPermission by rememberSaveable { mutableStateOf(false) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        // Playback works with or without visual notification permission granted.
+    }
+
+    val requestNotificationPermissionIfNeeded = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !askedNotifPermission) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                askedNotifPermission = true
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
     val navItems = listOf(
         NavDestinationItem(AppTab.EDITOR, EditorRoute, Icons.Default.EditNote, "nav_tab_editor"),
         NavDestinationItem(AppTab.READER, ReaderRoute, Icons.Default.Book, "nav_tab_reader"),
@@ -211,17 +240,19 @@ fun MultiTtsApp(
         val studio = LocalStudioColors.current
 
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val useNavigationRail = maxWidth >= 840.dp
+            val isImmersiveReader = state.activeTab == AppTab.READER && state.isReaderFullscreen
+            val useNavigationRail = maxWidth >= 840.dp && !isImmersiveReader
 
             Scaffold(
                 contentWindowInsets = WindowInsets.safeDrawing,
                 containerColor = MaterialTheme.colorScheme.background,
                 topBar = {
-                    TopAppBar(
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.surface,
-                            titleContentColor = MaterialTheme.colorScheme.onSurface
-                        ),
+                    if (!isImmersiveReader) {
+                        TopAppBar(
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                titleContentColor = MaterialTheme.colorScheme.onSurface
+                            ),
                         title = {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -292,9 +323,10 @@ fun MultiTtsApp(
                             }
                         }
                     )
+                    }
                 },
                 bottomBar = {
-                    if (!useNavigationRail) {
+                    if (!useNavigationRail && !isImmersiveReader) {
                         NavigationBar(
                             containerColor = MaterialTheme.colorScheme.surface
                         ) {
@@ -405,6 +437,7 @@ fun MultiTtsApp(
                                     onOpenDialogueModal = { viewModel.openDialogueVoiceModal() },
                                     onToggleOmitSymbols = { viewModel.setOmitParenthesesAndSymbols(it) },
                                     onStartOrToggleReading = {
+                                        requestNotificationPermissionIfNeeded()
                                         if (state.readerChunks.isNotEmpty() && state.playbackState != com.example.model.PlaybackState.IDLE) {
                                             viewModel.readerEngine.togglePlayPause()
                                         } else {
@@ -421,8 +454,14 @@ fun MultiTtsApp(
                             composable<ReaderRoute> {
                                 RealTimeReaderTab(
                                     state = state,
-                                    onPlayChunk = { viewModel.readerEngine.playChunk(it) },
-                                    onTogglePlayPause = { viewModel.readerEngine.togglePlayPause() },
+                                    onPlayChunk = {
+                                        requestNotificationPermissionIfNeeded()
+                                        viewModel.readerEngine.playChunk(it)
+                                    },
+                                    onTogglePlayPause = {
+                                        requestNotificationPermissionIfNeeded()
+                                        viewModel.readerEngine.togglePlayPause()
+                                    },
                                     onStop = { viewModel.readerEngine.stopPlayback() },
                                     onRetryChunk = { viewModel.readerEngine.retryChunk(it) },
                                     onSetSentencesPerChunk = { viewModel.setSentencesPerChunk(it) },
@@ -436,7 +475,10 @@ fun MultiTtsApp(
                                         viewModel.prepareExportReaderMp3 { fileName ->
                                             createMp3Launcher.launch(fileName)
                                         }
-                                    }
+                                    },
+                                    onSelectFontSize = { viewModel.setFontSize(it) },
+                                    onToggleFullscreen = { viewModel.toggleReaderFullscreen() },
+                                    onExitFullscreen = { viewModel.setReaderFullscreen(false) }
                                 )
                             }
 
